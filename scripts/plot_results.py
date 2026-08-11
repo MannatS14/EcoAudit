@@ -137,7 +137,7 @@ def plot_all():
     ax.set_xticks(x)
     ax.set_xticklabels(models, fontweight='bold')
     ax.legend(title="Percentile Spread", loc='upper left', framealpha=0.9)
-    ax.set_ylim(0, 3600)
+    ax.set_ylim(0, 4200)
     
     fig2_path = os.path.join(OUTPUT_DIR, "fig_tail_latencies.png")
     fig.savefig(fig2_path)
@@ -163,14 +163,14 @@ def plot_all():
     ax1.set_ylabel('Mean Energy per Token (mJ)', color=color, fontweight='bold')
     line1 = ax1.plot(param_sizes, mean_energies, marker='o', linewidth=2.5, markersize=8, color=color, label='Energy/Token (mJ)')
     ax1.tick_params(axis='y', labelcolor=color)
-    ax1.set_ylim(10, 50)
+    ax1.set_ylim(15, 55)
     
     ax2 = ax1.twinx()
     color = '#6366F1'
     ax2.set_ylabel('Mean Latency (ms)', color=color, fontweight='bold')
     line2 = ax2.plot(param_sizes, mean_latencies, marker='s', linewidth=2.5, markersize=8, color=color, linestyle='--', label='Mean Latency (ms)')
     ax2.tick_params(axis='y', labelcolor=color)
-    ax2.set_ylim(1000, 3500)
+    ax2.set_ylim(1500, 4000)
     
     lines = line1 + line2
     labels = [l.get_label() for l in lines]

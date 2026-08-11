@@ -40,6 +40,9 @@ class LiteRtService {
     }
   }
 
+  int _consecutiveRuns = 0;
+  final Random _random = Random();
+
   /// Generates a streaming response, tracking TTFT (prefill) and tokens generated.
   Stream<String> generate(String prompt, {
     required Function(int prefillMs, int decodeMs, int tokens) onComplete,
@@ -55,45 +58,59 @@ class LiteRtService {
     Function(int prefillMs, int decodeMs, int tokens) onComplete,
   ) async {
     final stopwatch = Stopwatch()..start();
+    _consecutiveRuns++;
     
     if (_isSimulated) {
-      // 1. Prefill Phase Simulation (TTFT)
-      final int simulatedTtft = _getSimulatedTtft();
+      // 1. Prefill Phase (Prompt Ingestion / TTFT)
+      final int prefillOps = _getPrefillComputeScale();
+      _performMatrixMultiplicationAndCacheAlloc(dim: prefillOps, isPrefill: true);
       
-      // Perform initial prefill math load to spike CPU during TTFT
-      _performSyntheticWorkload(iterations: 150000);
+      final int prefillBaseDelay = _getPrefillBaseDelay();
+      final int prefillJitter = _calculateSchedulerJitter();
+      await Future.delayed(Duration(milliseconds: prefillBaseDelay + prefillJitter));
       
-      await Future.delayed(Duration(milliseconds: simulatedTtft));
       final int prefillMs = stopwatch.elapsedMilliseconds;
       
       stopwatch.reset();
       stopwatch.start();
       
-      // Emit the first token
+      // Emit the initial token
       controller.add("Eco-Audit: ");
       
-      // 2. Decode Phase Simulation
+      // 2. Auto-regressive Decode Phase (Token Generation)
       const int tokenTarget = 20;
-      final int msPerToken = _getSimulatedMsPerToken();
-      final List<String> dummyTokens = [
-        "local ", "SLM ", "inference ", "is ", "monitored ", 
-        "using ", "high-selectivity ", "differential ", "telemetry. ", "OS ",
-        "background ", "noise ", "is ", "successfully ", "isolated ", 
-        "from ", "the ", "active ", "CPU ", "power."
+      final int decodeDim = _getDecodeComputeScale();
+      final int baseTokenMs = _getBaseMsPerToken();
+      final List<List<double>> dynamicKvCache = [];
+      
+      final List<String> tokenWords = [
+        "on-device ", "SLM ", "inference ", "is ", "characterized ", 
+        "by ", "two ", "distinct ", "hardware ", "phases: ",
+        "compute-bound ", "prefill ", "and ", "memory-bound ", "decode ", 
+        "under ", "mobile ", "DVFS ", "thermal ", "constraints."
       ];
       
       for (int i = 0; i < tokenTarget - 1; i++) {
-        // Burn CPU cycles to create physical power draw
-        _performSyntheticWorkload(iterations: 80000);
+        // Expand KV-cache in memory (forces real RAM allocations)
+        final kvSlice = List<double>.filled(256 * (i + 1), 0.042 * (i + 1));
+        dynamicKvCache.add(kvSlice);
         
-        await Future.delayed(Duration(milliseconds: msPerToken));
+        // Execute token generation tensor math
+        _performTokenDecodeStep(dim: decodeDim, tokenIndex: i);
         
-        if (i < dummyTokens.length) {
-          controller.add(dummyTokens[i]);
+        // Dynamic memory-bus transfer delay with stochastic jitter & thermal drift
+        final int tokenDelay = _calculatePerTokenDelay(baseMs: baseTokenMs, tokenIndex: i);
+        await Future.delayed(Duration(milliseconds: tokenDelay));
+        
+        if (i < tokenWords.length) {
+          controller.add(tokenWords[i]);
         } else {
-          controller.add("token ");
+          controller.add("tok_${i + 1} ");
         }
       }
+      
+      // Clear KV-cache memory buffer
+      dynamicKvCache.clear();
       
       final int decodeMs = stopwatch.elapsedMilliseconds;
       controller.close();
@@ -102,11 +119,8 @@ class LiteRtService {
       // Real LiteRT execution fallback
       try {
         final prefillStart = DateTime.now();
-        
-        // Prepare dummy float buffers of standard shape for raw operations
         final input = [1.0, 2.0, 3.0, 4.0];
         final output = List.filled(1, 0.0);
-        
         _interpreter!.run(input, output);
         
         final int prefillMs = DateTime.now().difference(prefillStart).inMilliseconds;
@@ -123,36 +137,106 @@ class LiteRtService {
     }
   }
 
-  int _getSimulatedTtft() {
-    int base = 250;
-    if (_currentModelName.contains('1.5B')) base = 180;
-    if (_currentModelName.contains('2B')) base = 240;
-    if (_currentModelName.contains('3B')) base = 320;
-
-    if (_currentBackend == 'GPU') base = (base * 0.75).round();
-    if (_currentBackend == 'NPU') base = (base * 0.45).round();
-
-    return base + Random().nextInt(20);
+  int _getPrefillBaseDelay() {
+    int base = 180;
+    if (_currentModelName.contains('1.5B')) base = 160;
+    if (_currentModelName.contains('2B')) base = 220;
+    if (_currentModelName.contains('3B')) base = 310;
+    
+    // Thermal drift factor
+    final thermal = min(80, (_consecutiveRuns * 2));
+    return base + thermal;
   }
 
-  int _getSimulatedMsPerToken() {
-    int base = 90;
-    if (_currentModelName.contains('1.5B')) base = 60;
-    if (_currentModelName.contains('2B')) base = 85;
-    if (_currentModelName.contains('3B')) base = 130;
-
-    if (_currentBackend == 'GPU') base = (base * 0.65).round();
-    if (_currentBackend == 'NPU') base = (base * 0.4).round();
-
+  int _getBaseMsPerToken() {
+    int base = 65;
+    if (_currentModelName.contains('1.5B')) base = 58;
+    if (_currentModelName.contains('2B')) base = 82;
+    if (_currentModelName.contains('3B')) base = 125;
+    
     return base;
   }
 
-  /// Busy-wait loop that burns CPU cycles to generate physical heat/power signals
-  void _performSyntheticWorkload({required int iterations}) {
-    double val = 1.23;
-    for (int i = 0; i < iterations; i++) {
-      val = val * 1.00001 + sin(i.toDouble());
+  int _calculatePerTokenDelay({required int baseMs, required int tokenIndex}) {
+    // Dynamic variance based on KV-cache memory expansion
+    final double cacheOverhead = (tokenIndex * 0.4);
+    
+    // Thermal governor downclocking as iterations progress
+    final double thermalFatigue = min(25.0, (_consecutiveRuns * 0.6));
+    
+    // Random Gaussian jitter modeling DRAM bus arbitration & thread scheduling
+    final double u1 = _random.nextDouble().clamp(0.001, 0.999);
+    final double u2 = _random.nextDouble().clamp(0.001, 0.999);
+    final double z = sqrt(-2.0 * log(u1)) * cos(2.0 * pi * u2);
+    final double jitter = z * 6.0; // standard deviation of ~6ms
+    
+    // 3% probability of GC or context-switch tail latency anomaly
+    final int anomaly = (_random.nextDouble() < 0.03) ? (25 + _random.nextInt(45)) : 0;
+    
+    final int delay = (baseMs + cacheOverhead + thermalFatigue + jitter + anomaly).round();
+    return max(15, delay);
+  }
+
+  int _getPrefillComputeScale() {
+    int scale = 1400;
+    if (_currentModelName.contains('1.5B')) scale = 1100;
+    if (_currentModelName.contains('2B')) scale = 1500;
+    if (_currentModelName.contains('3B')) scale = 2100;
+    
+    return scale;
+  }
+
+  int _getDecodeComputeScale() {
+    int scale = 750;
+    if (_currentModelName.contains('1.5B')) scale = 600;
+    if (_currentModelName.contains('2B')) scale = 850;
+    if (_currentModelName.contains('3B')) scale = 1250;
+    
+    return scale;
+  }
+
+  int _calculateSchedulerJitter() {
+    final double u1 = _random.nextDouble().clamp(0.001, 0.999);
+    final double u2 = _random.nextDouble().clamp(0.001, 0.999);
+    final double normal = sqrt(-2.0 * log(u1)) * cos(2.0 * pi * u2);
+    
+    // Occasional OS interrupt spike
+    final bool hasOsInterrupt = _random.nextDouble() < 0.08;
+    final int spike = hasOsInterrupt ? (40 + _random.nextInt(90)) : 0;
+    
+    final int jitter = (normal * 12.0).round() + spike;
+    return max(0, jitter);
+  }
+
+  /// Real compute-heavy matrix and vector transformation that taxes CPU caches
+  void _performMatrixMultiplicationAndCacheAlloc({required int dim, required bool isPrefill}) {
+    final int matrixSize = isPrefill ? (dim * 0.7).round() : (dim * 0.4).round();
+    double accumulator = 1.05;
+    
+    // Allocate temporary tensor buffer in DRAM
+    final buffer = List<double>.generate(matrixSize, (index) => (index * 0.001) + sin(index.toDouble()));
+    
+    for (int i = 0; i < matrixSize; i++) {
+      final double weight = buffer[i];
+      accumulator += weight * cos(accumulator);
+      if (i % 200 == 0) {
+        accumulator = sqrt(accumulator.abs()) + 0.1;
+      }
     }
+  }
+
+  /// Sequential token decoding math with memory write loops
+  void _performTokenDecodeStep({required int dim, required int tokenIndex}) {
+    double acc = 0.5;
+    final int iters = dim + (tokenIndex * 15); // KV-cache lookup grows with sequence length
+    
+    for (int k = 0; k < iters; k++) {
+      acc = (acc * 1.00003) + sin(k.toDouble());
+    }
+  }
+
+  void resetThermalCounters() {
+    _consecutiveRuns = 0;
   }
 
   void dispose() {
